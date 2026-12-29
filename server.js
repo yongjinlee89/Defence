@@ -79,10 +79,19 @@ function sendFull(socket, room) {
   socket.emit('state', { v: room._seq, f: room._snap });
 }
 
+/** 게임 전체 상태 — 시작할 때, 중간에 들어왔을 때, 어긋났을 때만. 그 뒤는 행동만 보내면 브라우저가 이어서 계산한다 */
+function sendSim(target, room) {
+  if (room.sim) target.emit('sim', JSON.parse(JSON.stringify(room.sim.s)));
+}
+
 function getRoom(roomId) {
   let room = rooms.get(roomId);
   if (!room) {
-    room = new Room(roomId, (r) => broadcast(r));
+    room = new Room(roomId, {
+      onChange: broadcast,
+      onAct: (r, x) => io.to(r.id).emit('act', x),
+      onBeat: (r, b) => io.to(r.id).emit('beat', b),
+    });
     rooms.set(roomId, room);
   }
   return room;
@@ -124,6 +133,7 @@ io.on('connection', (socket) => {
     if (ack) ack({ ok: true, roomId });
     // 순서 중요: 새 사람에게 직전 스냅샷을 먼저 주고, 그 위에 얹을 패치를 방 전체에 뿌린다
     sendFull(socket, room);
+    sendSim(socket, room);
     broadcast(room);
   });
 
@@ -131,7 +141,9 @@ io.on('connection', (socket) => {
     const s = sessions.get(socket.id);
     if (!s) return;
     const room = rooms.get(s.roomId);
-    if (room) sendFull(socket, room);
+    if (!room) return;
+    sendFull(socket, room);
+    sendSim(socket, room);
   });
 
   // 백그라운드 탭 절전 — 방송 채널에서 빠지고, 30분 넘게 안 돌아오면 연결을 끊는다
@@ -151,6 +163,7 @@ io.on('connection', (socket) => {
     if (!room) return;
     socket.join(s.roomId);
     sendFull(socket, room);
+    sendSim(socket, room);
   });
 
   function withRoom(handler) {
@@ -173,7 +186,7 @@ io.on('connection', (socket) => {
         result = { ok: false, error: '처리 중 오류가 났습니다.' };
       }
       if (ack) ack(result);
-      if (result.ok) broadcast(room);
+      if (result.ok && !result.quiet) broadcast(room);
     };
   }
 
@@ -181,19 +194,16 @@ io.on('connection', (socket) => {
   socket.on('updateSettings', withRoom((room, pid, p) => room.updateSettings(pid, p)));
   socket.on('addBot', withRoom((room, pid) => room.addBot(pid)));
   socket.on('removeBot', withRoom((room, pid) => room.removeBot(pid)));
-  socket.on('startGame', withRoom((room, pid) => room.start(pid)));
+  socket.on('startGame', withRoom((room, pid) => {
+    const r = room.start(pid);
+    if (r.ok) sendSim(io.to(room.id), room);
+    return r;
+  }));
   socket.on('restart', withRoom((room, pid) => room.restart(pid)));
 
   /* ------------------------------------------------------------ 게임 행동 */
-  socket.on('build', withRoom((room, pid, p) => room.gameAction(pid, (g) => g.build(pid, p.idx, p.kind))));
-  socket.on('upgrade', withRoom((room, pid, p) => room.gameAction(pid, (g) => g.upgrade(pid, p.idx, p.slot))));
-  socket.on('research', withRoom((room, pid, p) => room.gameAction(pid, (g) => g.research(pid, p.key))));
-  socket.on('upgradeLand', withRoom((room, pid, p) => room.gameAction(pid, (g) => g.upgradeLand(pid, p.idx))));
-  socket.on('demolish', withRoom((room, pid, p) => room.gameAction(pid, (g) => g.demolish(pid, p.idx, p.slot))));
-  socket.on('train', withRoom((room, pid, p) => room.gameAction(pid, (g) => g.train(pid, p.idx, p.unit, p.qty))));
-  socket.on('move', withRoom((room, pid, p) => room.gameAction(pid, (g) => g.move(pid, p.from, p.to, p.units))));
-  socket.on('attack', withRoom((room, pid, p) => room.gameAction(pid, (g) => g.attack(pid, p.from, p.to, p.units))));
-  socket.on('retreat', withRoom((room, pid, p) => room.gameAction(pid, (g) => g.retreat(pid, p.idx))));
+  // 행동 하나: [종류, 값, 값] — 규칙은 public/sim.js 의 check/apply. 방 상태는 안 바뀌므로 따로 방송하지 않는다
+  socket.on('act', withRoom((room, pid, p) => ({ ...room.playerAct(pid, p.a), quiet: true })));
 
   /* ------------------------------------------------------------ 기타 */
   socket.on('leaveRoom', withRoom((room, pid) => {

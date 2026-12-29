@@ -2,12 +2,12 @@
   "name": "territory-defense",
   "version": "1.0.0",
   "private": true,
-  "description": "디펜스 - 영토 확장 실시간 멀티플레이어 디펜스 게임 (Node.js + Socket.IO)",
+  "description": "디펜스 - 바다와 육지의 기지 공방전 (Node.js + Socket.IO)",
   "main": "server.js",
   "scripts": {
     "start": "node server.js",
     "dev": "node server.js",
-    "test": "node test/game.test.js && node test/room.test.js && node test/bot.test.js",
+    "test": "node test/sim.test.js && node test/room.test.js && node test/bot.test.js",
     "balance": "node test/balance.js"
   },
   "engines": {

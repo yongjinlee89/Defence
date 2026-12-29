@@ -1,54 +1,55 @@
 'use strict';
 
-const { Game } = require('./game');
-const { think: botThink } = require('./bot');
+const { Sim, TPS } = require('../public/sim');
+const { think: botThink, persona } = require('./bot');
 
-const MIN_PLAYERS = 2;
+const MIN_PLAYERS = 1; // 혼자 시작하면 컴퓨터가 하나 들어온다
 const MAX_PLAYERS = 6;
 
 const BOT_NAMES = ['알파', '베타', '감마', '델타', '엡실론'];
 
-const TICK_MS = 250; // 시뮬레이션 간격
-// 몇 틱마다 화면을 갱신할지 (250ms × 4 = 1초).
-// 무료 배포의 월 트래픽 한도 때문에 1초로 둔다 — 사람의 행동에는 즉시 브로드캐스트가 나가므로 체감 반응성은 그대로다.
-const BROADCAST_EVERY = 4;
-// 돈·순자산·시계 같은 "매초 조금씩 바뀌는 값" 은 이 주기(틱)로만 갱신한다 (250ms × 20 = 5초).
-// 사람이 행동하면(건설·훈련 등) 그 즉시 갱신해 잔액이 바로 맞게 보인다.
-const ECON_EVERY = 20;
-const BOT_THINK_MS = 1500;
+const TICK_MS = 1000 / TPS;
+// 행동은 몇 틱 뒤로 예약해서 뿌린다 — 모든 브라우저가 그 틱에 닿기 전에 받아 똑같은 순간에 실행하도록 (0.2초)
+const ACT_DELAY = 4;
+// 2초마다 "지금 몇 틱, 검산값 얼마" 를 보낸다. 시계를 맞추고, 어긋난 브라우저를 찾아낸다
+const BEAT_EVERY = 40;
+// 난이도별 컴퓨터의 판단 간격(틱)과 수입 배수. 손 빠르기만으로는 처음 하는 사람이 쉬움도 못 이겼다
+const BOT_THINK = [70, 34, 18];
+const BOT_RATE = [0.55, 0.75, 1];
 
 const DEFAULT_SETTINGS = {
-  startCash: 1200,
-  duration: 600,
-  raids: 0, // 약탈대 습격 (0 없음 / 1 있음)
+  time: 12, // 제한 시간(분)
+  level: 1, // 컴퓨터 실력: 0 쉬움 / 1 보통 / 2 어려움
 };
 
 const SETTING_CHOICES = {
-  startCash: [800, 1200, 2000, 3000],
-  duration: [600, 900, 1200],
-  raids: [0, 1],
+  time: [8, 12, 16],
+  level: [0, 1, 2],
 };
 
 /**
  * 방 하나. 대기실 상태와 실시간 게임 루프를 관리한다.
+ * 게임 안의 일은 state() 에 싣지 않는다 — 브라우저가 sim.js 로 똑같이 계산하므로 행동(onAct)과 박자(onBeat)만 보낸다.
  * phase: 'lobby' | 'playing' | 'ended'
  */
 class Room {
-  constructor(id, onChange) {
+  constructor(id, { onChange, onAct, onBeat } = {}) {
     this.id = id;
     this.onChange = onChange || (() => {});
+    this.onAct = onAct || (() => {});
+    this.onBeat = onBeat || (() => {});
     this.phase = 'lobby';
     this.settings = { ...DEFAULT_SETTINGS };
     this.players = [];
     this.hostId = null;
-    this.game = null;
+    this.sim = null;
     this.chat = [];
     this._chatSeq = 0;
     this.updatedAt = Date.now();
     this._loop = null;
-    this._ticks = 0;
-    this._botClock = 0;
-    this._econFresh = false; // 다음 state() 에서 돈·시계 스냅샷을 새로 만들지
+    this._t0 = 0; // 게임을 시작한 시각 (틱을 실제 시간에 맞춘다)
+    this._done = 0; // 그 뒤로 돌린 틱 수
+    this._bots = [];
     // 서버가 diff 브로드캐스트에 쓰는 "마지막으로 보낸 스냅샷" (server.js 가 관리)
     this._snap = null;
     this._seq = 0;
@@ -174,13 +175,18 @@ class Room {
     if (this.phase !== 'lobby') return { ok: false, error: '이미 시작했습니다.' };
     if (playerId !== this.hostId) return { ok: false, error: '방장만 시작할 수 있습니다.' };
     const connected = this.players.filter((p) => p.connected);
-    if (connected.length < MIN_PLAYERS) return { ok: false, error: `최소 ${MIN_PLAYERS}명이 필요합니다. (컴퓨터를 추가해도 됩니다)` };
+    if (connected.length < MIN_PLAYERS) return { ok: false, error: `최소 ${MIN_PLAYERS}명이 필요합니다.` };
+    // 상대가 있어야 하는 게임이라, 혼자면 컴퓨터 하나를 넣어 준다
+    if (connected.length === 1) {
+      this.addBot(playerId);
+      connected.push(this.players[this.players.length - 1]);
+    }
     this.phase = 'playing';
-    this.game = new Game(
-      connected.map((p) => ({ id: p.id, name: p.name })),
-      { ...this.settings }
+    this.sim = Sim.create(
+      connected.map((p) => ({ id: p.id, name: p.name, rate: p.isBot ? BOT_RATE[this.settings.level] : 1 })),
+      { ...this.settings, seed: (Math.random() * 0xffffffff) >>> 0 }
     );
-    this.game.pushLog(`게임 시작! 시작 자금 ${this.settings.startCash}, 제한 시간 ${Math.round(this.settings.duration / 60)}분. 공장으로 돈을 벌고, 타워와 병력으로 지키고, 이웃을 쳐서 영토를 넓히세요.`);
+    this._bots = connected.map((p, i) => (p.isBot ? { i, mem: persona(Math.random) } : null)).filter(Boolean);
     this.startLoop();
     this.touch();
     return { ok: true };
@@ -189,7 +195,7 @@ class Room {
   resetToLobby() {
     this.stopLoop();
     this.phase = 'lobby';
-    this.game = null;
+    this.sim = null;
     this.players = this.players.filter((p) => p.connected || p.isBot);
     if (!this.player(this.hostId)) this.reassignHost();
     this.touch();
@@ -208,9 +214,9 @@ class Room {
 
   startLoop() {
     this.stopLoop();
-    this._ticks = 0;
-    this._botClock = 0;
-    this._loop = setInterval(() => this.step(), TICK_MS);
+    this._t0 = Date.now();
+    this._done = 0;
+    this._loop = setInterval(() => this.catchUp(), TICK_MS);
   }
 
   stopLoop() {
@@ -224,57 +230,69 @@ class Room {
     this.stopLoop();
   }
 
-  step() {
-    if (this.phase !== 'playing' || !this.game) return;
-    this.game.tick(TICK_MS / 1000);
+  /** 타이머가 늦게 불려도(윈도우는 15ms 단위) 실제 시간만큼 틱을 돌린다 */
+  catchUp() {
+    let n = Math.floor((Date.now() - this._t0) / TICK_MS) - this._done;
+    if (n > 2 * TPS) {
+      // 서버가 잠들었다 깬 경우 — 밀린 시간을 한꺼번에 돌리지 않고 버린다
+      this._t0 += (n - 2 * TPS) * TICK_MS;
+      n = 2 * TPS;
+    }
+    this._done += n;
+    this.advance(n);
+  }
 
-    this._botClock += TICK_MS;
-    if (this._botClock >= BOT_THINK_MS) {
-      this._botClock = 0;
-      let changed = false;
-      for (const p of this.players) {
-        if (!p.isBot) continue;
+  advance(n) {
+    const sim = this.sim;
+    for (let k = 0; k < n && this.phase === 'playing'; k++) {
+      sim.step();
+      const t = sim.s.tick;
+      if (sim.s.ended) {
+        this.phase = 'ended';
+        this.stopLoop();
+        this.touch();
+        this.onBeat(this, { t, h: sim.checksum() });
+        this.onChange(this);
+        return;
+      }
+      if (t % BEAT_EVERY === 0) this.onBeat(this, { t, h: sim.checksum() });
+      const every = BOT_THINK[sim.s.level];
+      for (const b of this._bots) {
+        if ((t + b.i * 7) % every) continue;
         try {
-          if (botThink(this.game, p.id)) changed = true;
+          const a = botThink(sim, b.i, b.mem);
+          if (a) this.act(b.i, a);
         } catch (err) {
           console.error('[bot] 판단 중 오류', err);
         }
       }
-      if (changed) {
-        this.onChange(this);
-        return;
-      }
     }
-
-    if (this.game.ended) {
-      this.phase = 'ended';
-      this.stopLoop();
-      this.touch();
-      this.onChange(this);
-      return;
-    }
-
-    this._ticks++;
-    if (this._ticks % ECON_EVERY === 0) this._econFresh = true;
-    if (this._ticks % BROADCAST_EVERY === 0) this.onChange(this);
   }
 
-  gameAction(playerId, fn) {
-    if (this.phase !== 'playing' || !this.game) return { ok: false, error: '게임 중이 아닙니다.' };
-    if (!this.game.player(playerId)) return { ok: false, error: '게임 참가자가 아닙니다.' };
-    const result = fn(this.game);
-    if (result && result.ok) {
-      this.touch();
-      this._econFresh = true; // 돈을 썼으니 잔액을 바로 보여 준다
-    }
-    return result;
+  /** 행동을 예약하고 모두에게 알린다. 지금 안 되는 행동이면 보내지 않고 이유를 돌려준다 */
+  act(pi, [op, a, b]) {
+    const err = this.sim.check(pi, op, a, b);
+    if (err) return { ok: false, error: err };
+    const x = [this.sim.s.tick + ACT_DELAY, pi, op, a, b || 0];
+    this.sim.s.pend.push(x);
+    this.onAct(this, x);
+    return { ok: true };
+  }
+
+  playerAct(playerId, a) {
+    if (this.phase !== 'playing' || !this.sim) return { ok: false, error: '게임 중이 아닙니다.' };
+    const pi = this.sim.s.ps.findIndex((p) => p.id === playerId);
+    if (pi < 0) return { ok: false, error: '게임 참가자가 아닙니다.' };
+    // 모두에게 그대로 퍼지는 값이므로 모양을 엄격하게 본다
+    if (!Array.isArray(a) || typeof a[0] !== 'string' || !Number.isInteger(a[1]) || !Number.isInteger(a[2] || 0)) return { ok: false, error: '알 수 없는 행동입니다.' };
+    this.touch();
+    return this.act(pi, a);
   }
 
   /* ---------------------------------------------------------------- 로그/상태 */
 
   pushLog(text) {
-    if (this.game) this.game.pushLog(text);
-    else this.pushChat('알림', text);
+    this.pushChat('알림', text);
   }
 
   pushChat(name, text) {
@@ -284,7 +302,7 @@ class Room {
 
   /** 방 전체에 뿌릴 완전한 상태. 숨은 정보가 없으므로 한 번만 만들어 모두에게 같은 것을 보낸다. */
   state() {
-    const base = {
+    return {
       roomId: this.id,
       phase: this.phase,
       hostId: this.hostId,
@@ -296,13 +314,7 @@ class Room {
       // 배열이 아니라 id 키 객체 — 창이 밀릴 때 전체 재전송을 막는다
       chat: Object.fromEntries(this.chat.slice(-60).map((e) => [e.id, e])),
     };
-    if (this.game) {
-      base.game = this.game.publicState({ econ: this._econFresh });
-      this._econFresh = false;
-      base.log = Object.fromEntries(this.game.log.slice(-50).map((e) => [e.id, e]));
-    }
-    return base;
   }
 }
 
-module.exports = { Room, MIN_PLAYERS, MAX_PLAYERS, DEFAULT_SETTINGS, SETTING_CHOICES, TICK_MS };
+module.exports = { Room, BOT_THINK, BOT_RATE, MIN_PLAYERS, MAX_PLAYERS, DEFAULT_SETTINGS, SETTING_CHOICES, BEAT_EVERY, ACT_DELAY };
